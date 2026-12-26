@@ -65,6 +65,17 @@ struct {
 	__type(value, struct args_t);
 } start SEC(".maps");
 
+// Per-CPU scratch buffer so gadget_get_user_stack_from_tracepoint (which
+// tail-calls into otel_tc_tp) runs BEFORE gadget_reserve_buf acquires a
+// ring-buffer reference (required by Linux 6.14+ verifier ref-leak checks
+// and reduces live stack across the subprogram call on older kernels).
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct gadget_user_stack);
+} ustack_tmp SEC(".maps");
+
 GADGET_TRACER_MAP(events, 1024 * 256);
 
 GADGET_TRACER(open, events, event);
@@ -137,9 +148,23 @@ static __always_inline int trace_exit(struct syscall_trace_exit *ctx)
 	if (targ_failed && ret >= 0)
 		goto cleanup; /* want failed only */
 
+	/* Collect user stack (and optional otel_tc_tp tail-call) into per-CPU
+	 * scratch BEFORE acquiring a ringbuf reference via gadget_reserve_buf.
+	 */
+	__u32 zero = 0;
+	struct gadget_user_stack *scratch =
+		bpf_map_lookup_elem(&ustack_tmp, &zero);
+	if (scratch)
+		gadget_get_user_stack_from_tracepoint(ctx, scratch);
+
 	event = gadget_reserve_buf(&events, sizeof(*event));
 	if (!event)
 		goto cleanup;
+
+	if (scratch)
+		event->ustack = *scratch;
+	else
+		__builtin_memset(&event->ustack, 0, sizeof(event->ustack));
 
 	fd = 0;
 	errval = 0;
@@ -158,11 +183,6 @@ static __always_inline int trace_exit(struct syscall_trace_exit *ctx)
 
 	/* event data */
 	gadget_process_populate(&event->proc);
-	/* trace_open is a tracepoint gadget: OTel symbolization is not available
-	 * for tracepoint programs, but the plain user stack is still collected
-	 * and symbolized by the symbol-table symbolizer.
-	 */
-	gadget_get_user_stack_from_tracepoint(ctx, &event->ustack);
 
 	bpf_probe_read_user_str(&event->fname, sizeof(event->fname), ap->fname);
 	event->flags_raw = ap->flags;

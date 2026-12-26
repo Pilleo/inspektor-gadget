@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cilium/ebpf"
 	log "github.com/sirupsen/logrus"
 	otelinterpreterconfig "go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -74,10 +75,11 @@ type otelResolverInstance struct {
 	trc *oteltracer.Tracer
 
 	// trampolines holds the profiler's external probe entry programs
-	// (kprobe__external and perf_event__external) and their per-probe
-	// ext_probe_value maps, loaded via the upstream RegisterCollectTrampoline
-	// API. Gadget programs tail-call into them (via the otel_tc_kprobe and
-	// otel_tc_perf prog arrays). They are retained for the lifetime of the
+	// (kprobe__external, perf_event__external, and lazily-registered
+	// tracepoint__external) and their per-probe ext_probe_value maps,
+	// loaded via the RegisterCollectTrampoline API. Gadget programs
+	// tail-call into them via the otel_tc_kprobe, otel_tc_perf, and
+	// otel_tc_tp prog arrays. They are retained for the lifetime of the
 	// instance and closed in Close().
 	trampolines *collectTrampolineProbe
 
@@ -217,20 +219,66 @@ func (o *otelResolverInstance) Close() {
 	}
 }
 
+type trampolineInserter interface {
+	InsertInto(progArray *ebpf.Map, key uint32) error
+	Close() error
+}
+
 // collectTrampolineProbe implements the oteltracer.Probe interface. Its Load
-// method registers the profiler's kprobe and perf_event entry programs
+// method eagerly registers the profiler's kprobe and perf_event entry programs
 // (kprobe__external, perf_event__external) via the RegisterCollectTrampoline
-// API.
+// API, and stores the registrar state needed to lazily register the tracepoint
+// entry program (tracepoint__external) on first demand.
 //
 // Each trampoline comes with its own per-CPU ext_probe_value map (CtxMap).
 // Before the tail call, the gadget writes a fresh correlation id into it; it
 // reaches unwind_stop as the trace's context value, which deduplicates
 // identical stacks and writes the id to use (the gadget's, or the one of the
-// cached stack) to generic_params. Using separate maps for kprobe and perf
-// keeps a perf_event NMI from overwriting the id of an interrupted kprobe.
+// cached stack) to generic_params. Using separate maps per program type keeps
+// a perf_event NMI from overwriting the id of an interrupted kprobe or
+// tracepoint.
 type collectTrampolineProbe struct {
-	kprobe *oteltracer.CollectTrampolineRef
-	perf   *oteltracer.CollectTrampolineRef
+	mu              sync.Mutex
+	kprobe          *oteltracer.CollectTrampolineRef
+	perf            *oteltracer.CollectTrampolineRef
+	tracepoint      trampolineInserter
+	registerTracept func() (trampolineInserter, error)
+	closed          bool
+}
+
+type lazyTracepointTarget struct {
+	probe *collectTrampolineProbe
+}
+
+func (t *lazyTracepointTarget) InsertInto(progArray *ebpf.Map, key uint32) error {
+	tp, err := t.probe.getOrRegisterTracepoint()
+	if err != nil {
+		return err
+	}
+	return tp.InsertInto(progArray, key)
+}
+
+func (p *collectTrampolineProbe) getOrRegisterTracepoint() (trampolineInserter, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, errors.New("collect trampoline probe is closed")
+	}
+	if p.tracepoint != nil {
+		return p.tracepoint, nil
+	}
+	if p.registerTracept == nil {
+		return nil, errors.New("tracepoint collect trampoline registrar is not initialized")
+	}
+	tp, err := p.registerTracept()
+	if err != nil {
+		return nil, fmt.Errorf("registering tracepoint collect trampoline: %w", err)
+	}
+	if tp == nil {
+		return nil, errors.New("registering tracepoint collect trampoline returned nil")
+	}
+	p.tracepoint = tp
+	return p.tracepoint, nil
 }
 
 func (p *collectTrampolineProbe) Load(_ context.Context, _ oteltracer.ProbeRegistrar, probeCtx *oteltracer.ProbeContext) error {
@@ -251,31 +299,67 @@ func (p *collectTrampolineProbe) Load(_ context.Context, _ oteltracer.ProbeRegis
 		p.Unload()
 		return fmt.Errorf("registering perf_event collect trampoline: %w", err)
 	}
+	p.mu.Lock()
+	p.registerTracept = func() (trampolineInserter, error) {
+		ref, err := probeCtx.RegisterCollectTrampoline(meta, oteltracer.ProbeTracepoint)
+		if err != nil {
+			return nil, err
+		}
+		if ref == nil {
+			return nil, errors.New("registering tracepoint collect trampoline returned nil")
+		}
+		return ref, nil
+	}
+	p.mu.Unlock()
 	return nil
 }
 
 func (p *collectTrampolineProbe) Unload() error {
+	p.mu.Lock()
+	p.closed = true
+	kprobe := p.kprobe
+	p.kprobe = nil
+	perf := p.perf
+	p.perf = nil
+	tp := p.tracepoint
+	p.tracepoint = nil
+	p.mu.Unlock()
+
 	var errs []error
-	if p.kprobe != nil {
-		errs = append(errs, p.kprobe.Close())
-		p.kprobe = nil
+	if kprobe != nil {
+		errs = append(errs, kprobe.Close())
 	}
-	if p.perf != nil {
-		errs = append(errs, p.perf.Close())
-		p.perf = nil
+	if perf != nil {
+		errs = append(errs, perf.Close())
+	}
+	if tp != nil {
+		errs = append(errs, tp.Close())
 	}
 	return errors.Join(errs...)
+}
+
+func (p *collectTrampolineProbe) snapshot() (kprobe, perf *oteltracer.CollectTrampolineRef) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.kprobe, p.perf
 }
 
 func (o *otelResolverInstance) GetEbpfReplacements() map[string]any {
 	if o.trc == nil || o.trampolines == nil {
 		return nil
 	}
-	return map[string]any{
-		symbolizer.OtelEbpfProgramKprobe:    o.trampolines.kprobe,
-		symbolizer.OtelEbpfProgramPerf:      o.trampolines.perf,
-		symbolizer.OtelGenericParamsMapName: o.trc.GetGenericParamsEbpfMap(),
+	repl := map[string]any{
+		symbolizer.OtelGenericParamsMapName:  o.trc.GetGenericParamsEbpfMap(),
+		symbolizer.OtelEbpfProgramTracepoint: &lazyTracepointTarget{probe: o.trampolines},
 	}
+	kprobe, perf := o.trampolines.snapshot()
+	if kprobe != nil {
+		repl[symbolizer.OtelEbpfProgramKprobe] = kprobe
+	}
+	if perf != nil {
+		repl[symbolizer.OtelEbpfProgramPerf] = perf
+	}
+	return repl
 }
 
 func (o *otelResolverInstance) Resolve(task symbolizer.Task, stackQueries []symbolizer.StackItemQuery, stackResponses []symbolizer.StackItemResponse) ([]symbolizer.StackItemResponse, error) {
@@ -290,56 +374,62 @@ func (o *otelResolverInstance) Resolve(task symbolizer.Task, stackQueries []symb
 		return nil, nil
 	}
 
-	// Collect user (non-kernel) frames from the otel profiler.
-	type userFrame struct {
-		functionName string
-	}
-	var userFrames []userFrame
+	// Collect user (non-kernel, non-error) frames in a single pass.
+	// Track real function names separately from synthetic fileName+0xoffset
+	// fallbacks so native-only short/equal stacks still let symtab/debuginfod run.
+	result := make([]symbolizer.StackItemResponse, 0, len(frames))
+	hasFunctionName := false
+	hasMapping := false
 	for _, f := range frames {
 		v := f.Value()
-		if v.Type == libpf.KernelFrame {
+		if v.Type == libpf.KernelFrame || v.Type.IsError() {
 			continue
 		}
-		name := v.FunctionName.String()
-		if name == "" && v.Mapping.Valid() {
-			fileName := v.Mapping.Value().File.Value().FileName.String()
-			if fileName != "" {
-				name = fmt.Sprintf("%s+0x%x", fileName, uint64(v.AddressOrLineno))
+		if name := v.FunctionName.String(); name != "" {
+			hasFunctionName = true
+			result = append(result, symbolizer.StackItemResponse{Symbol: name, Found: true})
+			log.Debugf("OtelResolverInstance.Resolve: resolved frame %d: %s", len(result)-1, name)
+			continue
+		}
+		if v.Mapping.Valid() {
+			if fileName := v.Mapping.Value().File.Value().FileName.String(); fileName != "" {
+				hasMapping = true
+				result = append(result, symbolizer.StackItemResponse{
+					Symbol: fmt.Sprintf("%s+0x%x", fileName, uint64(v.AddressOrLineno)),
+					Found:  true,
+				})
+				continue
 			}
 		}
-		userFrames = append(userFrames, userFrame{
-			functionName: name,
-		})
+		// Never emit {Found: false, Symbol: ""} inside a replacement slice, or
+		// ustack.go will splice an unrelated native FP address into this slot.
+		symbol := "[unknown]"
+		if v.AddressOrLineno != 0 {
+			symbol = fmt.Sprintf("0x%x", uint64(v.AddressOrLineno))
+		}
+		result = append(result, symbolizer.StackItemResponse{Symbol: symbol, Found: true})
 	}
 
 	log.Debugf("OtelResolverInstance.Resolve: otel has %d user frames, native stack has %d entries",
-		len(userFrames), len(stackResponses))
+		len(result), len(stackResponses))
 
-	// The otel profiler captures the full interpreted stack (e.g., 20 Python
-	// frames) while bpf_get_stackid only sees the native C stack (e.g., 2
-	// CPython interpreter frames). When otel has more frames, build a new
-	// response of the right size and return it as a replacement.
-	result := stackResponses
-	if len(userFrames) > len(stackResponses) {
-		result = make([]symbolizer.StackItemResponse, len(userFrames))
+	if len(result) == 0 || (!hasFunctionName && !hasMapping) {
+		return nil, nil
 	}
 
-	for i, uf := range userFrames {
-		if i >= len(result) {
-			break
-		}
-		if uf.functionName != "" {
-			result[i].Symbol = uf.functionName
-			result[i].Found = true
-			log.Debugf("OtelResolverInstance.Resolve: resolved frame %d: %s", i, uf.functionName)
-		}
-	}
-
-	// Return non-nil replacement only if we built a new, larger slice.
-	// This signals the orchestrator to use otel's stack and skip remaining
-	// resolvers (native addresses don't correspond to these frames).
-	if len(userFrames) > len(stackResponses) {
+	// Replace stackResponses whenever OTel resolved real function names
+	// (interpreted/JIT/Go stacks of any length) or unwound deeper than native FP.
+	if hasFunctionName || len(result) > len(stackResponses) {
 		return result, nil
+	}
+
+	// Native-only fallback (mapping offsets only, length <= stackResponses):
+	// fill unresolved slots in place and return nil so symtab/debuginfod can
+	// still upgrade them to real ELF function names.
+	for i, item := range result {
+		if !stackResponses[i].Found {
+			stackResponses[i] = item
+		}
 	}
 	return nil, nil
 }
@@ -521,8 +611,9 @@ func (o *otelResolverInstance) startOtelEbpfProfiler(ctx context.Context) error 
 	o.trc = trc
 
 	// Load the profiler's external probe entry programs (kprobe__external and
-	// perf_event__external) via the upstream RegisterCollectTrampoline API.
-	// Gadget kprobe/uprobe and perf_event programs tail-call into them to
+	// perf_event__external eagerly, and tracepoint__external lazily on first
+	// demand) via the RegisterCollectTrampoline API. Gadget kprobe/uprobe,
+	// perf_event, and classic tracepoint programs tail-call into them to
 	// trigger stack unwinding. One trampoline per program type is shared
 	// across all gadgets: IG correlates traces to events via its own
 	// correlation id (the trace's context value and the generic_params
@@ -541,11 +632,13 @@ func (o *otelResolverInstance) startOtelEbpfProfiler(ctx context.Context) error 
 
 	// Cleanup ebpf maps when a process terminates
 	if err := trc.AttachSchedMonitor(); err != nil {
+		_ = probe.Unload()
 		trc.Close()
 		return fmt.Errorf("attaching scheduler monitor: %w", err)
 	}
 
 	if err := trc.StartMapMonitors(ctx); err != nil {
+		_ = probe.Unload()
 		trc.Close()
 		return fmt.Errorf("starting map monitors: %w", err)
 	}

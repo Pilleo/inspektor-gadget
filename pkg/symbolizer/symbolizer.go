@@ -23,11 +23,13 @@ import (
 )
 
 const (
-	OtelGenericParamsMapName     = "otel_generic_params"
-	OtelTailCallForKprobeMapName = "otel_tc_kprobe"
-	OtelEbpfProgramKprobe        = "otel_ebpf_program_kprobe"
-	OtelTailCallForPerfMapName   = "otel_tc_perf"
-	OtelEbpfProgramPerf          = "otel_ebpf_program_perf"
+	OtelGenericParamsMapName         = "otel_generic_params"
+	OtelTailCallForKprobeMapName     = "otel_tc_kprobe"
+	OtelEbpfProgramKprobe            = "otel_ebpf_program_kprobe"
+	OtelTailCallForPerfMapName       = "otel_tc_perf"
+	OtelEbpfProgramPerf              = "otel_ebpf_program_perf"
+	OtelTailCallForTracepointMapName = "otel_tc_tp"
+	OtelEbpfProgramTracepoint        = "otel_ebpf_program_tracepoint"
 )
 
 const (
@@ -228,7 +230,7 @@ func (s *Symbolizer) GetEbpfReplacements() map[string]any {
 }
 
 func (s *Symbolizer) Resolve(task Task, stackQueries []StackItemQuery) ([]StackItemResponse, error) {
-	if len(stackQueries) == 0 || len(s.resolvers) == 0 {
+	if len(s.resolvers) == 0 || (len(stackQueries) == 0 && task.CorrelationID == 0) {
 		return nil, nil
 	}
 	res := make([]StackItemResponse, len(stackQueries))

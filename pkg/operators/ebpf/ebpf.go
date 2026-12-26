@@ -713,10 +713,32 @@ func (i *ebpfInstance) PreStart(gadgetCtx operators.GadgetContext) error {
 }
 
 // otelTailCallTarget is the OTel eBPF Profiler entry program that gadgets tail
-// call into (oteltracer.CollectTrampolineRef). It is stored in the gadget
-// context under symbolizer.OtelEbpfProgramKprobe or OtelEbpfProgramPerf.
+// call into (oteltracer.CollectTrampolineRef, or a lazy wrapper for
+// tracepoints). It is stored in the gadget context under
+// symbolizer.OtelEbpfProgramKprobe, OtelEbpfProgramPerf, or
+// OtelEbpfProgramTracepoint.
 type otelTailCallTarget interface {
 	InsertInto(progArray *ebpf.Map, key uint32) error
+}
+
+// matchOtelTailCallMap reports whether any program in programs references
+// mapName with the expected BPF program type want. Mismatched-type referrers
+// are passed to warn.
+func matchOtelTailCallMap(programs map[string]*ebpf.ProgramSpec, mapName string, want ebpf.ProgramType, warn func(format string, args ...any)) bool {
+	matched := false
+	for name, prog := range programs {
+		refs := prog.Instructions.ReferenceOffsets()
+		if _, ok := refs[mapName]; !ok {
+			continue
+		}
+		if prog.Type == want {
+			matched = true
+		} else if warn != nil {
+			warn("program %q (type %s) references OTel tail call map %q (expects %s); OTel eBPF Profiler symbolization only supports matching program types",
+				name, prog.Type, mapName, want)
+		}
+	}
+	return matched
 }
 
 func (i *ebpfInstance) Start(gadgetCtx operators.GadgetContext) error {
@@ -902,10 +924,10 @@ func (i *ebpfInstance) Start(gadgetCtx operators.GadgetContext) error {
 	// Load the OTel entry programs into their type-matching prog-array maps.
 	// OTel symbolization uses BPF tail calls, which require the tail-called
 	// program and the caller to share the same BPF_PROG_TYPE. We therefore
-	// keep two separate prog arrays: otel_tc_kprobe (for kprobe/kretprobe/
-	// uprobe/uretprobe gadget programs) and otel_tc_perf (for perf_event
-	// gadget programs). Each is populated only with its matching-type entry
-	// program.
+	// keep three separate prog arrays: otel_tc_kprobe (for kprobe/kretprobe/
+	// uprobe/uretprobe gadget programs), otel_tc_perf (for perf_event gadget
+	// programs), and otel_tc_tp (for classic tracepoint gadget programs).
+	// Each is populated only with its matching-type entry program.
 	otelTailCalls := []struct {
 		mapName string
 		progVar string
@@ -913,15 +935,19 @@ func (i *ebpfInstance) Start(gadgetCtx operators.GadgetContext) error {
 	}{
 		{symbolizer.OtelTailCallForKprobeMapName, symbolizer.OtelEbpfProgramKprobe, ebpf.Kprobe},
 		{symbolizer.OtelTailCallForPerfMapName, symbolizer.OtelEbpfProgramPerf, ebpf.PerfEvent},
+		{symbolizer.OtelTailCallForTracepointMapName, symbolizer.OtelEbpfProgramTracepoint, ebpf.TracePoint},
 	}
 	for _, tc := range otelTailCalls {
 		otelEbpfProgramI, ok := gadgetCtx.GetVar(tc.progVar)
-		if !ok {
+		if !ok || otelEbpfProgramI == nil {
 			continue
 		}
 		otelEbpfProgram, ok := otelEbpfProgramI.(otelTailCallTarget)
 		if !ok {
 			return fmt.Errorf("invalid otel ebpf program %q: expected InsertInto(*ebpf.Map, uint32), got %T", tc.progVar, otelEbpfProgramI)
+		}
+		if rv := reflect.ValueOf(otelEbpfProgram); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			continue
 		}
 		progMap, ok := collection.Maps[tc.mapName]
 		if !ok {
@@ -936,20 +962,7 @@ func (i *ebpfInstance) Start(gadgetCtx operators.GadgetContext) error {
 		// map; otherwise the update would fail (or the tail call could
 		// never run). Warn about mismatched-type referrers, which cannot
 		// be symbolized with the OTel eBPF Profiler.
-		matched := false
-		for name, prog := range i.collectionSpec.Programs {
-			refs := prog.Instructions.ReferenceOffsets()
-			if _, ok := refs[tc.mapName]; !ok {
-				continue
-			}
-			if prog.Type == tc.want {
-				matched = true
-			} else {
-				i.logger.Warnf("program %q (type %s) references OTel tail call map %q (expects %s); OTel eBPF Profiler symbolization only supports matching program types",
-					name, prog.Type, tc.mapName, tc.want)
-			}
-		}
-		if !matched {
+		if !matchOtelTailCallMap(i.collectionSpec.Programs, tc.mapName, tc.want, i.logger.Warnf) {
 			continue
 		}
 
