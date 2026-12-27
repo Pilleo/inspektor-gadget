@@ -236,4 +236,4 @@ replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/nota
 //   with a correlation id (stack_cache2correlation_id LRU, generic_params map)
 // - GetStackCacheMap() and GetGenericParamsEbpfMap() accessors
 // Please keep in sync with examples/go.mod
-replace go.opentelemetry.io/ebpf-profiler => github.com/inspektor-gadget/opentelemetry-ebpf-profiler v0.0.202650-0.20261208150058-69731273afc6
+replace go.opentelemetry.io/ebpf-profiler => github.com/Pilleo/opentelemetry-ebpf-profiler v0.0.202650-0.20261227144754-89567a1d944c

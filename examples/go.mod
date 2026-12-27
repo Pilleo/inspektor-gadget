@@ -195,4 +195,4 @@ replace github.com/inspektor-gadget/inspektor-gadget => ../
 replace github.com/notaryproject/notation-go => github.com/inspektor-gadget/notation-go v1.3.3
 
 // keep in sync with root module to preserve tracer/types import path
-replace go.opentelemetry.io/ebpf-profiler => github.com/inspektor-gadget/opentelemetry-ebpf-profiler v0.0.202650-0.20261208150058-69731273afc6
+replace go.opentelemetry.io/ebpf-profiler => github.com/Pilleo/opentelemetry-ebpf-profiler v0.0.202650-0.20261227144754-89567a1d944c
